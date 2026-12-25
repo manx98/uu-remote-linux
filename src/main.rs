@@ -63,6 +63,7 @@ mod rtp_metadata;
 mod initialization;
 mod system_metrics;
 mod clipboard;
+mod clipboard_image;
 mod clipboard_protocol;
 mod clipboard_rich;
 mod viewer_metrics;

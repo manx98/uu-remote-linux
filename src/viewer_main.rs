@@ -12,6 +12,7 @@ mod viewer;
 use viewer::clipboard;
 #[path="clipboard_protocol.rs"] mod clipboard_protocol;
 #[path="clipboard_rich.rs"] mod clipboard_rich;
+mod clipboard_image;
 #[cfg(test)] #[path="terminal.rs"] mod terminal;
 #[cfg(test)] #[path="file_trans.rs"] mod file_trans;
 #[cfg(test)] #[path="initialization.rs"] mod initialization;

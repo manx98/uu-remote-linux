@@ -68,10 +68,10 @@ pub fn text_chunk_request(request_id: u64, part: &str, more: bool) -> Vec<u8> {
 /// the chunk limit arrives as several RPCs and only completes on the last one, so `Ok(None)`
 /// means either "this RPC carries no text" or "one chunk is buffered, more to come".
 pub fn read_text_request(assembly: &mut Assembly, request: &[u8]) -> Result<Option<(Vec<u8>,String)>, &'static str> {
-    if request.len()>MAX_TEXT+256 {return Err("clipboard RPC exceeds limit");}
     let fields=decode_wire(request).map_err(|_|"invalid clipboard RPC")?;
     let data=fields.iter().find(|f|f.number==10);
     let Some(data)=data else {return Ok(None);};
+    if request.len()>MAX_TEXT+256 {return Err("clipboard RPC exceeds limit");}
     let header=fields.iter().find(|f|f.number==1).ok_or("missing clipboard RPC header")?;
     let WireValue::Bytes(header)=header.value else {return Err("invalid clipboard RPC header");};
     if header.len()>32 {return Err("invalid clipboard RPC header length");}

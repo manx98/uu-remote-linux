@@ -1,5 +1,7 @@
-//! Text-only desktop clipboard format negotiation. No file formats are offered.
+//! Text and bounded Windows image clipboard negotiation. No file formats offered.
 use crate::clipboard::MAX_TEXT;
+use crate::clipboard_image::{ImageData,ImageFormat,PreparedImage,CF_DIB,CF_DIBV5,MAX_IMAGE_BYTES};
+use std::{sync::Arc,time::{Instant,Duration}};
 use crate::clipboard_protocol::{nested,varint};
 use crate::protocol::{decode_wire,WireValue};
 use std::collections::BTreeMap;
@@ -8,19 +10,27 @@ const UNICODE_TEXT:u64=13;
 /// The official Mac host offers its pasteboard text as format id 0 named `public.utf8-plain-text` (observed live).
 const MAC_TEXT:&str="public.utf8-plain-text";
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
-enum TextFormat {Windows,Mac}
+enum TextFormat {Windows,Mac,Dib,DibV5,Png(u64)}
 impl TextFormat {
     fn of(format:&[u8])->Option<Self>{
-        if number(format,1)==Ok(UNICODE_TEXT){return Some(Self::Windows)}
+        let id=number(format,1).ok()?;
+        if id==UNICODE_TEXT{return Some(Self::Windows)}
+        if id==CF_DIB{return Some(Self::Dib)}
+        if id==CF_DIBV5{return Some(Self::DibV5)}
+        if id>=0xc000 && (text_field(format,2).is_ok_and(|s|s=="PNG"||s=="image/png")
+            ||text_field(format,3).is_ok_and(|s|s=="PNG"||s=="image/png")){return Some(Self::Png(id))}
         let named=|n|text_field(format,n).is_ok_and(|s|s==MAC_TEXT);
         (named(2)||named(3)).then_some(Self::Mac)
     }
-    fn id(self)->u64{match self{Self::Windows=>UNICODE_TEXT,Self::Mac=>0}}
-    fn name(self)->&'static str{match self{Self::Windows=>"CF_UNICODETEXT",Self::Mac=>MAC_TEXT}}
+    fn id(self)->u64{match self{Self::Windows=>UNICODE_TEXT,Self::Mac=>0,Self::Dib=>CF_DIB,Self::DibV5=>CF_DIBV5,Self::Png(id)=>id}}
+    fn name(self)->&'static str{match self{Self::Windows=>"CF_UNICODETEXT",Self::Mac=>MAC_TEXT,Self::Dib=>"CF_DIB",Self::DibV5=>"CF_DIBV5",Self::Png(_)=>"PNG"}}
     /// Issue #151 reports that Windows registers even `predefined_13` as a custom format.
     /// Omit the name for predefined id 13; verified with the official Windows viewer on an X11 host.
-    fn offer_name(self)->Option<&'static str>{match self{Self::Windows=>None,Self::Mac=>Some(MAC_TEXT)}}
-    fn encode(self,text:&str)->Vec<u8>{match self{Self::Windows=>encode_windows(text),Self::Mac=>text.as_bytes().to_vec()}}
+    fn offer_name(self)->Option<&'static str>{match self{Self::Windows|Self::Dib|Self::DibV5=>None,Self::Mac=>Some(MAC_TEXT),Self::Png(_)=>Some("PNG")}}
+    fn is_image(self)->bool{matches!(self,Self::Dib|Self::DibV5|Self::Png(_))}
+    fn limit(self)->usize{if self.is_image(){MAX_IMAGE_BYTES}else{MAX_BYTES}}
+    fn max_blocks(self)->usize{if self.is_image(){1024}else{MAX_BYTES/BLOCK_BYTES+2}}
+    fn encode(self,text:&str)->Option<Vec<u8>>{match self{Self::Windows=>Some(encode_windows(text)),Self::Mac=>Some(text.as_bytes().to_vec()),_=>None}}
     fn decode(self,data:&[u8])->Result<String,&'static str>{
         match self{
             Self::Windows=>decode_windows(data),
@@ -31,16 +41,25 @@ impl TextFormat {
                 if text.contains('\0'){return Err("embedded NUL in clipboard text");}
                 Ok(text.to_owned())
             }
+            _=>Err("not a text clipboard format"),
         }
+    }
+    fn receive(self,data:Vec<u8>)->Result<Received,&'static str>{
+        if self.is_image(){
+            if data.is_empty()||data.len()>MAX_IMAGE_BYTES{return Err("invalid clipboard image size")}
+            let format=match self{Self::Dib=>ImageFormat::Dib,Self::DibV5=>ImageFormat::DibV5,Self::Png(_)=>ImageFormat::Png,_=>unreachable!()};
+            Ok(Received::Image(ImageData{format,bytes:Arc::new(data)}))
+        }else{self.decode(&data).map(Received::Text)}
     }
 }
 const BLOCK_BYTES:usize=0x20000;
 const MAX_BYTES:usize=MAX_TEXT*2+2;
-pub struct ResultMessages {pub messages:Vec<(u32,Vec<u8>)>,pub text:Option<String>}
-impl Default for ResultMessages {fn default()->Self{Self{messages:Vec::new(),text:None}}}
-struct Pending {key:String, format:TextFormat, count:Option<usize>, blocks:BTreeMap<usize,Vec<u8>>}
+pub enum Received {Text(String), Image(ImageData)}
+pub struct ResultMessages {pub messages:Vec<(u32,Vec<u8>)>,pub text:Option<String>,pub image:Option<ImageData>}
+impl Default for ResultMessages {fn default()->Self{Self{messages:Vec::new(),text:None,image:None}}}
+struct Pending {key:String, format:TextFormat, count:Option<usize>, blocks:BTreeMap<usize,Vec<u8>>, total:usize, started:Instant}
 #[derive(Default)]
-pub struct State {local:Option<String>, pending:Option<Pending>, block_base:usize}
+pub struct State {local:Option<String>, local_image:Option<PreparedImage>, images_enabled:bool, pending:Option<Pending>, block_base:usize}
 pub fn format_ids(rpc:&[u8])->Vec<u64>{
     let Ok(Some(clip))=bytes(rpc,9) else{return Vec::new();};
     let Ok(Some(list))=bytes(clip,1) else{return Vec::new();};
@@ -52,7 +71,7 @@ pub fn format_ids(rpc:&[u8])->Vec<u64>{
 /// (ids, status codes, counts) and byte lengths, nested up to three levels. Never prints bytes,
 /// so clipboard text cannot reach the log.
 pub fn shape(data:&[u8])->String{
-    fn walk(data:&[u8],depth:u8,out:&mut String){
+    fn walk(data:&[u8],depth:u8,path:&mut Vec<u32>,out:&mut String){
         let Ok(fields)=decode_wire(data) else{out.push('?');return;};
         for (i,f) in fields.iter().take(16).enumerate(){
             if i>0{out.push(' ');}
@@ -60,14 +79,18 @@ pub fn shape(data:&[u8])->String{
                 WireValue::Varint(v)=>out.push_str(&format!("{}=v{}",f.number,v)),
                 WireValue::Bytes(b)=>{
                     out.push_str(&format!("{}:{}b",f.number,b.len()));
-                    if depth<3&&!b.is_empty()&&decode_wire(b).is_ok_and(|x|!x.is_empty()){out.push('{');walk(b,depth+1,out);out.push('}');}
+                    let content=(path.as_slice()==[9,3]&&matches!(f.number,1|3))
+                        ||(path.as_slice()==[10]&&f.number==2);
+                    if !content&&depth<3&&!b.is_empty()&&decode_wire(b).is_ok_and(|x|!x.is_empty()){
+                        path.push(f.number);out.push('{');walk(b,depth+1,path,out);out.push('}');path.pop();
+                    }
                 }
                 _=>out.push_str(&format!("{}:other",f.number)),
             }
         }
         if fields.len()>16{out.push_str(" ...");}
     }
-    let mut out=String::new();walk(data,0,&mut out);out
+    let mut out=String::new();walk(data,0,&mut Vec::new(),&mut out);out
 }
 
 fn int(field:u32,value:u64,out:&mut Vec<u8>){varint(u64::from(field)<<3,out);varint(value,out);}
@@ -118,19 +141,36 @@ impl State{
     /// A zero-based transfer receives ClipboardError.CB_FAILED=2, observed
     /// on TEXT 2026-12-25. Keep other dialects unchanged.
     pub fn for_windows_peer()->Self{Self{block_base:1,..Self::default()}}
+    pub fn enable_images(&mut self,enabled:bool){
+        self.images_enabled=enabled;
+        if !enabled{self.local_image=None;if self.pending.as_ref().is_some_and(|p|p.format.is_image()){self.pending=None;}}
+    }
+    pub fn offer_image(&mut self,id:u64,image:PreparedImage)->Result<Vec<u8>,&'static str>{
+        if !self.images_enabled{return Err("clipboard images unavailable")}
+        if image.dib.len()>MAX_IMAGE_BYTES||image.dibv5.len()>MAX_IMAGE_BYTES{return Err("clipboard image exceeds limit")}
+        self.local=None;self.local_image=Some(image);
+        let mut list=Vec::new();
+        // Predefined Windows formats must not carry a custom registration name.
+        for kind in [TextFormat::DibV5,TextFormat::Dib] {
+            let mut format=Vec::new();int(1,kind.id(),&mut format);nested(1,&format,&mut list);
+        }
+        Ok(request(id,1,&list))
+    }
+    fn expire(&mut self){if self.pending.as_ref().is_some_and(|p|p.started.elapsed()>Duration::from_secs(60)){self.pending=None;}}
     pub fn offer(&mut self,id:u64,text:String)->Result<Vec<u8>,&'static str>{self.offer_formats(id,text,&[TextFormat::Windows])}
     /// Viewer offers: Windows hosts pick CF_UNICODETEXT, the official Mac host its UTF-8 type.
     pub fn offer_any_host(&mut self,id:u64,text:String)->Result<Vec<u8>,&'static str>{self.offer_formats(id,text,&[TextFormat::Windows,TextFormat::Mac])}
     fn offer_formats(&mut self,id:u64,text:String,formats:&[TextFormat])->Result<Vec<u8>,&'static str>{
         if text.len()>MAX_TEXT{return Err("clipboard text exceeds limit");}
         if text.contains('\0')||encode_windows(&text).len()>MAX_BYTES{return Err("clipboard encoded text exceeds limit");}
-        self.local=Some(text);
+        self.local_image=None;self.local=Some(text);
         let mut list=Vec::new();
         for kind in formats {let mut format=Vec::new();int(1,kind.id(),&mut format);if let Some(name)=kind.offer_name(){string(2,name,&mut format);}nested(1,&format,&mut list);}
         Ok(request(id,1,&list))
     }
     pub fn request(&mut self,rpc:&[u8],next:&mut impl FnMut()->u64)->Result<ResultMessages,&'static str>{
-        if rpc.len()>MAX_BYTES+512{return Err("clipboard RPC exceeds limit");}
+        self.expire();
+        if rpc.len()>BLOCK_BYTES+4096{return Err("clipboard RPC exceeds limit");}
         let Some(clip)=bytes(rpc,9)? else{return Ok(ResultMessages::default());};
         let h=header(rpc)?;
         let mut out=ResultMessages::default();
@@ -138,29 +178,38 @@ impl State{
             out.messages.push((22,response(h,1,&[])));
             let fields=decode_wire(list).map_err(|_|"invalid clipboard format list")?;
             let offered:Vec<TextFormat>=fields.iter().filter(|f|f.number==1).filter_map(|f|match f.value{WireValue::Bytes(format)=>TextFormat::of(format),_=>None}).collect();
-            let chosen=if offered.contains(&TextFormat::Windows){Some(TextFormat::Windows)}else{offered.first().copied()};
-            let supports_text=chosen.is_some();
+            let chosen_image=if self.images_enabled {
+                [TextFormat::DibV5,TextFormat::Dib].into_iter().find(|f|offered.contains(f))
+                    .or_else(||offered.iter().find(|f|matches!(f,TextFormat::Png(_))).copied())
+            }else{None};
+            let chosen=chosen_image.or_else(||if offered.contains(&TextFormat::Windows){Some(TextFormat::Windows)}
+                else{offered.iter().find(|f|!f.is_image()).copied()});
+            let supports_text=chosen.is_some_and(|f|!f.is_image());
             self.pending=None;
-            if !supports_text{
+            if chosen.is_none(){
                 // Format ids/names only (never data), to learn non-Windows peers' text formats.
                 let formats:Vec<(u64,String)>=fields.iter().filter(|f|f.number==1).filter_map(|f|match f.value{WireValue::Bytes(format)=>Some(format),_=>None})
                     .take(8).map(|format|(number(format,1).unwrap_or(u64::MAX),decode_wire(format).ok().and_then(|x|x.into_iter().find_map(|y|match (y.number,y.value){(n,WireValue::Bytes(s)) if n!=1=>std::str::from_utf8(s).ok().map(|s|s.chars().take(48).collect()),_=>None})).unwrap_or_default())).collect();
                 log::info!("Clipboard offer without a supported text format: formats={formats:?}");
             }
-            log::info!("Clipboard format list acked: text supported={supports_text}");
+            log::info!("Clipboard format list acked: text supported={supports_text} image supported={}",chosen_image.is_some());
             if let Some(format)=chosen{
                 let id=next();
                 let epoch=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as u32;
                 let key=format!("{epoch:08x}-0000-4000-8000-{:012x}",id & 0xffffffffffff);
                 let mut ask=Vec::new();int(1,format.id(),&mut ask);string(2,&key,&mut ask);string(3,format.name(),&mut ask);
-                self.pending=Some(Pending{key,format,count:None,blocks:BTreeMap::new()});
+                self.pending=Some(Pending{key,format,count:None,blocks:BTreeMap::new(),total:0,started:Instant::now()});
                 out.messages.push((21,request(id,2,&ask)));
             }
         }else if let Some(ask)=bytes(clip,2)?{
             let key=text_field(ask,2)?;
             if key.len()>256||key.is_empty(){return Err("invalid clipboard block key");}
-            let format=if number(ask,1)?==UNICODE_TEXT{Some(TextFormat::Windows)}else if text_field(ask,3).is_ok_and(|s|s==MAC_TEXT){Some(TextFormat::Mac)}else{None};
-            let data=format.zip(self.local.as_ref()).map(|(format,text)|format.encode(text));
+            let id=number(ask,1)?;
+            let data=if self.images_enabled&&id==CF_DIB{self.local_image.as_ref().map(|image|image.dib.clone())}
+                else if self.images_enabled&&id==CF_DIBV5{self.local_image.as_ref().map(|image|image.dibv5.clone())}
+                else if id==UNICODE_TEXT{self.local.as_ref().and_then(|text|TextFormat::Windows.encode(text))}
+                else if text_field(ask,3).is_ok_and(|s|s==MAC_TEXT){self.local.as_ref().and_then(|text|TextFormat::Mac.encode(text))}
+                else{None};
             let mut confirm=Vec::new();int(1,if data.is_some(){1}else{2},&mut confirm);string(2,key,&mut confirm);
             if let Some(data)=&data{int(3,data.chunks(BLOCK_BYTES).len() as u64,&mut confirm);}
             out.messages.push((22,response(h,2,&confirm)));
@@ -176,22 +225,31 @@ impl State{
             let index=usize::try_from(number(block,2)?).map_err(|_|"invalid clipboard block index")?;
             let data=bytes(block,3)?.unwrap_or(&[]);
             log::info!("Clipboard incoming block metadata: index={} bytes={}",index,data.len());
-            if index>MAX_BYTES/BLOCK_BYTES+1||data.len()>MAX_BYTES{return Err("clipboard block exceeds limit");}
             let pending=self.pending.as_mut().ok_or("unsolicited clipboard block")?;
             if key!=pending.key{return Err("unexpected clipboard block key");}
+            if index>pending.format.max_blocks()||data.len()>BLOCK_BYTES||data.len()>pending.format.limit(){return Err("clipboard block exceeds limit");}
+            if pending.count.is_some_and(|count|index>count){return Err("clipboard block outside confirmed count");}
             if let Some(existing)=pending.blocks.get(&index){
                 if existing!=data{return Err("conflicting clipboard block");}
             }else{
-                if pending.blocks.values().map(Vec::len).sum::<usize>()+data.len()>MAX_BYTES{return Err("clipboard transfer exceeds limit");}
-                pending.blocks.insert(index,data.to_vec());
+                if pending.total+data.len()>pending.format.limit()||pending.blocks.len()>=pending.format.max_blocks(){return Err("clipboard transfer exceeds limit");}
+                pending.total+=data.len();pending.blocks.insert(index,data.to_vec());
             }
             let mut confirm=Vec::new();string(1,key,&mut confirm);int(2,index as u64,&mut confirm);int(3,1,&mut confirm);
             out.messages.push((22,response(h,3,&confirm)));
-            out.text=self.complete()?;
+            match self.complete()?{
+                Some(Received::Text(text))=>out.text=Some(text),
+                Some(Received::Image(image))=>out.image=Some(image),
+                None=>{}
+            }
         }
         Ok(out)
     }
     pub fn response(&mut self,rpc:&[u8])->Result<Option<String>,&'static str>{
+        Ok(match self.response_content(rpc)?{Some(Received::Text(text))=>Some(text),_=>None})
+    }
+    pub fn response_content(&mut self,rpc:&[u8])->Result<Option<Received>,&'static str>{
+        self.expire();
         let Some(clip)=bytes(rpc,5)? else{return Ok(None);};
         if let Some(confirm)=bytes(clip,3)? {
             // Official ClipboardDataBlockConfirm {block_key=1, block_id=2, err=3}.
@@ -206,20 +264,21 @@ impl State{
         log::info!("Clipboard data confirmation metadata: status={} block_count={}",status,number(confirm,3)?);
         if status!=1{self.pending=None;return Ok(None);}
         let count=usize::try_from(number(confirm,3)?).map_err(|_|"invalid clipboard block count")?;
-        if count==0||count>MAX_BYTES/BLOCK_BYTES+2{self.pending=None;return Err("invalid clipboard block count");}
+        if count==0||count>pending.format.max_blocks()||pending.blocks.len()>count{self.pending=None;return Err("invalid clipboard block count");}
         pending.count=Some(count);self.complete()
     }
-    fn complete(&mut self)->Result<Option<String>,&'static str>{
+    fn complete(&mut self)->Result<Option<Received>,&'static str>{
         let Some(pending)=&self.pending else{return Ok(None);};
         let Some(count)=pending.count else{return Ok(None);};
         // Native providers may number wire blocks from one while their internal
         // buffer slicing uses a zero-based index. Accept a complete contiguous
         // set in either convention; never complete from a missing middle block.
+        if pending.blocks.len()>count{self.pending=None;return Err("too many clipboard blocks")}
         let first=if (0..count).all(|i|pending.blocks.contains_key(&i)){0}
             else if (1..=count).all(|i|pending.blocks.contains_key(&i)){1}
             else{return Ok(None);};
         let data:Vec<u8>=(first..first+count).flat_map(|i|pending.blocks[&i].iter().copied()).collect();
-        let format=pending.format;self.pending=None;format.decode(&data).map(Some)
+        let format=pending.format;self.pending=None;format.receive(data).map(Some)
     }
 }
 
@@ -345,4 +404,59 @@ mod tests{
         let mut block=Vec::new();string(1,text_field(original,1).unwrap(),&mut block);int(2,1,&mut block);nested(3,bytes(original,3).unwrap().unwrap(),&mut block);
         assert_eq!(target.request(&request(99,3,&block),&mut next).unwrap().text,Some("中文🙂".into()));
     }
+    #[test]
+    fn windows_clipboard_image_multiblock_transfer_and_text_regression(){
+        let mut sender=State::for_windows_peer();
+        let mut receiver=State::for_windows_peer();
+        sender.enable_images(true);receiver.enable_images(true);
+        let (w,h)=(384,256);
+        let rgba:Vec<u8>=(0..w*h*4).map(|n|((n*37+(n>>4)*11)&255) as u8).collect();
+        let mut png=Vec::new();
+        {let mut enc=png::Encoder::new(&mut png,w as u32,h as u32);enc.set_color(png::ColorType::Rgba);enc.set_depth(png::BitDepth::Eight);
+         enc.write_header().unwrap().write_image_data(&rgba).unwrap();}
+        let prepared=crate::clipboard_image::prepare_png(&png).unwrap();
+        let expected=prepared.dibv5.clone();
+        let messages=sender.offer_image(1,prepared).unwrap();
+        assert_eq!(format_ids(&messages),vec![CF_DIBV5,CF_DIB]);
+        let mut id=20;let mut next=||{id+=1;id};
+        let request=receiver.request(&messages,&mut next).unwrap();
+        let ask=bytes(bytes(&request.messages[1].1,9).unwrap().unwrap(),2).unwrap().unwrap();
+        assert_eq!(number(ask,1),Ok(CF_DIBV5));
+        let blocks=sender.request(&request.messages[1].1,&mut next).unwrap();
+        assert!(blocks.messages.len()>3);
+        assert!(receiver.response_content(&blocks.messages[0].1).unwrap().is_none());
+        let mut image=None;
+        for (i,(_,message)) in blocks.messages.iter().skip(1).enumerate(){
+            let b=bytes(bytes(message,9).unwrap().unwrap(),3).unwrap().unwrap();
+            assert_eq!(number(b,2),Ok((i+1) as u64));
+            let result=receiver.request(message,&mut next).unwrap();
+            assert!(result.text.is_none());
+            if result.image.is_some(){image=result.image;}
+        }
+        let image=image.unwrap();assert_eq!(image.format,ImageFormat::DibV5);
+        assert!(image.bytes.as_slice()==expected.as_slice());
+        assert!(crate::clipboard_image::to_png(&image).is_ok());
+        let offer=sender.offer(2,"after image".into()).unwrap();
+        let asked=receiver.request(&offer,&mut next).unwrap();
+        let sent=sender.request(&asked.messages[1].1,&mut next).unwrap();
+        receiver.response(&sent.messages[0].1).unwrap();
+        assert_eq!(receiver.request(&sent.messages[1].1,&mut next).unwrap().text.as_deref(),Some("after image"));
+    }
+
+    #[test]
+    fn clipboard_text_only_peer_ignores_images_and_oversized_count(){
+        let mut sender=State::for_windows_peer();sender.enable_images(true);
+        let img=PreparedImage{dib:vec![0;100],dibv5:vec![0;100]};
+        let offer=sender.offer_image(10,img).unwrap();
+        let mut text_only=State::default();
+        let result=text_only.request(&offer,&mut||11).unwrap();
+        assert_eq!(result.messages.len(),1);
+        let mut receiver=State::for_windows_peer();receiver.enable_images(true);
+        let result=receiver.request(&offer,&mut||12).unwrap();
+        let ask=bytes(bytes(&result.messages[1].1,9).unwrap().unwrap(),2).unwrap().unwrap();
+        let key=text_field(ask,2).unwrap();
+        let mut confirm=Vec::new();int(1,1,&mut confirm);string(2,key,&mut confirm);int(3,1025,&mut confirm);
+        assert!(receiver.response_content(&response(header(&result.messages[1].1).unwrap(),2,&confirm)).is_err());
+    }
+
 }

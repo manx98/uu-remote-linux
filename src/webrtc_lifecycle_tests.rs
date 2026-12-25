@@ -835,3 +835,19 @@ async fn native_clipboard_echo_timeout_never_claims_unavailable_clipboard() {
     host.close().await.unwrap();
     viewer.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn clipboard_image_sctp_accepts_official_128k_block() {
+    let (host,channel,viewer,mut messages,_router)=local_control_pair().await;
+    let data:Vec<u8>=(0..0x20000).map(|i|(i%251) as u8).collect();
+    // One synthetic official clipboard data block with header and 128KiB payload.
+    let mut block=field_bytes(1,b"test-block");
+    field_varint(2,1,&mut block);
+    block.extend(field_bytes(3,&data));
+    let rich=field_bytes(3,&block);
+    let wire=capture_rpc(123,9,&rich);
+    channel.send(&wire.clone().into()).await.unwrap();
+    let received=receive(&mut messages,21,Duration::from_secs(5)).await.unwrap();
+    assert_eq!(wire,received);
+    host.close().await.unwrap();viewer.close().await.unwrap();
+}
