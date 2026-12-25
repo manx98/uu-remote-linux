@@ -542,6 +542,38 @@ async fn reply_when_portal_clipboard_ready_with<F>(
     }
 }
 
+// X11 TEXT may open after CONTROL's first Echo (observed on Windows connections 2026-12-25).
+// Wait briefly for actual native permission/readiness, never advertise an
+// unavailable bridge, and keep the CONTROL callback free for other requests.
+const NATIVE_CLIPBOARD_ECHO_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
+
+async fn reply_when_native_clipboard_ready(
+    channel: Arc<RTCDataChannel>,
+    sequence: Arc<std::sync::atomic::AtomicU64>,
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    mut ready: tokio::sync::watch::Receiver<Option<bool>>,
+    wait: std::time::Duration,
+) {
+    use std::sync::atomic::Ordering;
+    use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+    while let Some(mut request_seq) = recv_echo_while_open(&channel, &mut requests).await {
+        if ready.borrow().is_none() {
+            let _ = tokio::time::timeout(wait, ready.wait_for(|state|state.is_some())).await;
+            while let Ok(newer) = requests.try_recv() { request_seq = newer; }
+        }
+        if channel.ready_state() != RTCDataChannelState::Open { return; }
+        let clipboard = ready.borrow().unwrap_or(false);
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs();
+        let response = crate::control_protocol::encode_echo_response_with_clipboard(
+            sequence.fetch_add(1,Ordering::Relaxed),timestamp,request_seq,clipboard);
+        if let Err(error) = channel.send(&bytes::Bytes::from(response)).await {
+            log::warn!("CONTROL native Echo failed: {error}"); return;
+        }
+        log::info!("CONTROL native Echo answered: request_seq={request_seq} clipboard={clipboard}");
+    }
+}
+
 /// A promoted tool peer starts its TEXT clipboard after the viewer's echo was answered without
 /// ff_clipboard; declare it again on CONTROL once the bridge is ready (non-Mac Portal peers do
 /// the same; Mac UU 4.48.4 latches ff_clipboard from the first Echo reply only).
@@ -1148,6 +1180,13 @@ impl WebRtcSession {
         let mac_portal_bridge: Option<PortalClipboardBridge> =
             (desktop && controller == crate::input::Controller::Mac && portal_desktop.is_some())
                 .then(|| tokio::sync::watch::channel(PortalClipboardState::Pending).0);
+        // Native X11 desktop controllers must not latch an early false ff_clipboard.
+        let native_clipboard_bridge = (desktop && portal_desktop.is_none()
+            && capture.backend == crate::desktop_backend::DesktopBackend::X11
+            && capture.init_error.is_none()
+            && matches!(controller, crate::input::Controller::Windows | crate::input::Controller::Mac))
+            .then(|| tokio::sync::watch::channel::<Option<bool>>(None).0);
+        let peer_clipboard = crate::clipboard::PeerClipboard::new(controller);
         let last_echo_request = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let echo_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Same watcher the desktop session uses: the manager's when Portal owns the
@@ -1216,6 +1255,8 @@ impl WebRtcSession {
             let out_sequence = control_sequence.clone();
             let shared_clipboard_ready = text_clipboard_ready.clone();
             let mac_portal_bridge = mac_portal_bridge.clone();
+            let native_clipboard_bridge = native_clipboard_bridge.clone();
+            let peer_clipboard = peer_clipboard.clone();
             let last_echo_request = last_echo_request.clone();
             let echo_seen = echo_seen.clone();
             let channel_lock_state = channel_lock_state.clone();
@@ -1238,16 +1279,15 @@ impl WebRtcSession {
                 let reply_sequence = out_sequence.clone();
                 let channel_video_settings = peer_video_settings.clone();
                 let channel_actions = peer_actions.clone();
-                // Bridge sink plus the text that arrived before it existed. One mutex for both, so
-                // publishing the sink and handing the held text over cannot be split by a newer copy.
-                let clipboard_input = Arc::new(std::sync::Mutex::new((None::<tokio::sync::watch::Sender<Option<String>>>, None::<String>)));
-                let clipboard_assembly = Arc::new(std::sync::Mutex::new(crate::clipboard_protocol::Assembly::default()));
-                // Case-10 RPC text and the field-17 ClipboardChange stream each need their own
-                // reassembly window; one shared buffer would splice fragments across the two.
-                let clipboard_rpc_assembly = Arc::new(std::sync::Mutex::new(crate::clipboard_protocol::Assembly::default()));
-                let rich_state=Arc::new(std::sync::Mutex::new(crate::clipboard_rich::State::default()));
+                // State belongs to the peer, not to the channel that delivered
+                // the offer, response, or clipboard text.
+                let clipboard_input = peer_clipboard.sink.clone();
+                let clipboard_assembly = peer_clipboard.assembly.clone();
+                let clipboard_rpc_assembly = peer_clipboard.rpc_assembly.clone();
+                let rich_state = peer_clipboard.rich.clone();
                 let clipboard_enabled = shared_clipboard_ready.clone();
-                let (deferred_echo, deferred_requests) = if label == "CONTROL_DATA_CHANNEL" && mac_portal_bridge.is_some() {
+                let (deferred_echo, deferred_requests) = if label == "CONTROL_DATA_CHANNEL"
+                    && (mac_portal_bridge.is_some() || native_clipboard_bridge.is_some()) {
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     (Some(tx), Some(rx))
                 } else { (None, None) };
@@ -1574,6 +1614,7 @@ impl WebRtcSession {
                     let clipboard_sink = clipboard_input.clone();
                     let clipboard_ready = clipboard_enabled.clone();
                     let mac_portal_bridge = mac_portal_bridge.clone();
+                    let native_clipboard_bridge = native_clipboard_bridge.clone();
                     let clipboard_mobile = controller.is_mobile();
                     let last_echo_request = last_echo_request.clone();
                     let echo_seen = echo_seen.clone();
@@ -1599,6 +1640,7 @@ impl WebRtcSession {
                         let clipboard_sink = clipboard_sink.clone();
                         let clipboard_ready = clipboard_ready.clone();
                         let mac_portal_bridge = mac_portal_bridge.clone();
+                        let native_clipboard_bridge = native_clipboard_bridge.clone();
                         let rich_outgoing=rich_outgoing.clone();
                         let portal_desktop = open_desktop.clone();
                         let owner = open_owner.clone();
@@ -1606,17 +1648,20 @@ impl WebRtcSession {
                         let pc = desktop_pc.upgrade();
                         let text_out = open_text_out.clone();
                         Box::pin(async move {
-                          if let (Some(requests), Some(bridge), Some(desktop), Some(closed)) =
-                              (deferred_requests, &mac_portal_bridge, &portal_desktop, control_closed)
-                          {
-                              let reply = reply_when_portal_clipboard_ready(
-                                  channel.clone(), sequence.clone(), requests, bridge.subscribe(), desktop.clone());
-                              tokio::spawn(async move {
-                                  tokio::select! {
-                                      _ = closed.notified() => {},
-                                      _ = reply => {},
-                                  }
-                              });
+                          if let (Some(requests), Some(closed)) = (deferred_requests, control_closed) {
+                              if let (Some(bridge), Some(desktop)) = (&mac_portal_bridge, &portal_desktop) {
+                                  let reply = reply_when_portal_clipboard_ready(
+                                      channel.clone(), sequence.clone(), requests, bridge.subscribe(), desktop.clone());
+                                  tokio::spawn(async move {
+                                      tokio::select! { _ = closed.notified() => {}, _ = reply => {} }
+                                  });
+                              } else if let Some(bridge) = &native_clipboard_bridge {
+                                  let reply = reply_when_native_clipboard_ready(
+                                      channel.clone(), sequence.clone(), requests, bridge.subscribe(), NATIVE_CLIPBOARD_ECHO_WAIT);
+                                  tokio::spawn(async move {
+                                      tokio::select! { _ = closed.notified() => {}, _ = reply => {} }
+                                  });
+                              }
                           }
                           // Permission dialogs and first-frame waits must not occupy the
                           // channel-open callback or delay CONTROL message dispatch.
@@ -1656,22 +1701,16 @@ impl WebRtcSession {
                               let clipboard_cleanup = clipboard_sink.clone();
                               let rich_outgoing = rich_outgoing.clone();
                               let ready = bridge.ready.await.unwrap_or(false);
-                              clipboard_ready.store(ready,std::sync::atomic::Ordering::Relaxed);
+                              if !ready {
+                                  clipboard_ready.store(false,std::sync::atomic::Ordering::Release);
+                                  if let Some(bridge) = &native_clipboard_bridge { bridge.send_replace(Some(false)); }
+                                  log::warn!("Native text clipboard unavailable"); return;
+                              }
                               {
-                                  if !ready { log::warn!("Native text clipboard unavailable"); return; }
+                                  crate::clipboard::install_sink(&clipboard_sink,bridge.incoming);
+                                  clipboard_ready.store(true,std::sync::atomic::Ordering::Release);
+                                  if let Some(bridge) = &native_clipboard_bridge { bridge.send_replace(Some(true)); }
                                   log::info!("Native text clipboard bridge ready");
-                                  // One locked transition: inbound text can reach the bridge as soon as
-                                  // the sink is visible, so the text held from before the bridge existed
-                                  // is handed over in the same step and can never beat a newer copy.
-                                  let (sink, held) = {
-                                      let mut state = clipboard_sink.lock().unwrap();
-                                      state.0 = Some(bridge.incoming);
-                                      (state.0.clone(), state.1.take())
-                                  };
-                                  if let (Some(sink), Some(text)) = (sink, held) {
-                                      log::info!("Held clipboard text applied: bytes={}",text.len());
-                                      sink.send_replace(Some(text));
-                                  }
                                   if let Some(bridge) = &mac_portal_bridge {
                                       bridge.send_replace(match screen.portal.clone() {
                                           Some(session) => PortalClipboardState::Ready(session),
@@ -1728,7 +1767,8 @@ impl WebRtcSession {
                                   if let Some(bridge) = &mac_portal_bridge {
                                       bridge.send_replace(PortalClipboardState::Unavailable);
                                   }
-                                  clipboard_ready.store(false,std::sync::atomic::Ordering::Relaxed);
+                                  clipboard_ready.store(false,std::sync::atomic::Ordering::Release);
+                                  if let Some(bridge) = &native_clipboard_bridge { bridge.send_replace(Some(false)); }
                               }
                               if channel.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open { return; }
                               // A newer desktop took over this promoted tool peer; capture_desktop restarts the clipboard.
@@ -2311,7 +2351,7 @@ impl WebRtcSession {
                                                 if requests.send(seq).is_ok() {
                                                     return;
                                                 }
-                                                log::warn!("CONTROL Mac Portal Echo worker closed; falling back to immediate reply");
+                                                log::warn!("CONTROL clipboard Echo worker closed; falling back to immediate reply");
                                             }
                                             let response = crate::control_protocol::encode_echo_response_with_clipboard(
                                                 out_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2320,7 +2360,7 @@ impl WebRtcSession {
                                             if let Err(e) = reply_chan.send(&bytes::Bytes::from(response)).await {
                                                 log::error!("CONTROL echo response failed: {}", e);
                                             } else {
-                                                log::info!("CONTROL protobuf echo request answered");
+                                                log::info!("CONTROL protobuf echo request answered: clipboard={}",clipboard_ready.load(std::sync::atomic::Ordering::Acquire));
                                             }
                                         }
                                     }

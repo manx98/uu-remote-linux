@@ -22,13 +22,43 @@ pub fn deliver_or_hold(state: &std::sync::Mutex<SinkState>, text: String) {
     match state.0.clone() {
         Some(sink) => {
             log::info!("Native clipboard text received: bytes={}", text.len());
-            drop(state);
             sink.send_replace(Some(text));
         }
         None => {
             log::info!("Native clipboard text held for bridge: bytes={}", text.len());
             state.1 = Some(text);
         }
+    }
+}
+
+/// Publish the bridge and replay pending input atomically, including across
+/// CONTROL/TEXT callbacks. A newer copy cannot be overwritten by the held one.
+pub fn install_sink(state: &std::sync::Mutex<SinkState>, sink: watch::Sender<Option<String>>) {
+    let mut state = state.lock().unwrap();
+    if let Some(text) = state.1.take() {
+        log::info!("Held clipboard text applied: bytes={}",text.len());
+        sink.send_replace(Some(text));
+    }
+    state.0 = Some(sink);
+}
+
+/// All clipboard data channels of one peer share the same sink, assembly and
+/// negotiated format state. The native bridge itself is owned by TEXT.
+#[derive(Clone, Default)]
+pub struct PeerClipboard {
+    pub sink: std::sync::Arc<std::sync::Mutex<SinkState>>,
+    pub assembly: std::sync::Arc<std::sync::Mutex<crate::clipboard_protocol::Assembly>>,
+    pub rpc_assembly: std::sync::Arc<std::sync::Mutex<crate::clipboard_protocol::Assembly>>,
+    pub rich: std::sync::Arc<std::sync::Mutex<crate::clipboard_rich::State>>,
+}
+
+impl PeerClipboard {
+    pub fn new(controller:crate::input::Controller)->Self {
+        let state=Self::default();
+        if controller==crate::input::Controller::Windows {
+            *state.rich.lock().unwrap()=crate::clipboard_rich::State::for_windows_peer();
+        }
+        state
     }
 }
 
@@ -40,6 +70,32 @@ mod sink_tests {
         deliver_or_hold(&state, "older".into());
         deliver_or_hold(&state, "newer".into());
         assert_eq!(state.lock().unwrap().1.as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn control_and_text_share_peer_state_but_not_other_peers() {
+        let control = super::PeerClipboard::default();
+        let text = control.clone();
+        let other = super::PeerClipboard::default();
+        deliver_or_hold(&control.sink, "control first".into());
+        let (sink, latest) = tokio::sync::watch::channel(None);
+        super::install_sink(&text.sink, sink);
+        assert_eq!(latest.borrow().as_deref(), Some("control first"));
+        deliver_or_hold(&control.sink, "control second".into());
+        assert_eq!(latest.borrow().as_deref(), Some("control second"));
+        assert!(other.sink.lock().unwrap().0.is_none());
+        assert!(other.sink.lock().unwrap().1.is_none());
+        // A TEXT offer is answered using the identical rich state on CONTROL.
+        let offer = text.rich.lock().unwrap().offer(1, "test".into()).unwrap();
+        let mut viewer = crate::clipboard_rich::State::default();
+        let asks = viewer.request(&offer,&mut ||2).unwrap();
+        let ask = asks.messages.iter().find(|m|m.0==21).unwrap();
+        let replies = control.rich.lock().unwrap().request(&ask.1,&mut||3).unwrap();
+        assert_eq!(replies.messages.len(),2);
+        let confirm = replies.messages.iter().find(|m|m.0==22).unwrap();
+        viewer.response(&confirm.1).unwrap();
+        let block = replies.messages.iter().find(|m|m.0==21).unwrap();
+        assert_eq!(viewer.request(&block.1,&mut||4).unwrap().text.as_deref(),Some("test"));
     }
 }
 

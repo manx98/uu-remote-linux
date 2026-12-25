@@ -40,7 +40,7 @@ pub struct ResultMessages {pub messages:Vec<(u32,Vec<u8>)>,pub text:Option<Strin
 impl Default for ResultMessages {fn default()->Self{Self{messages:Vec::new(),text:None}}}
 struct Pending {key:String, format:TextFormat, count:Option<usize>, blocks:BTreeMap<usize,Vec<u8>>}
 #[derive(Default)]
-pub struct State {local:Option<String>, pending:Option<Pending>}
+pub struct State {local:Option<String>, pending:Option<Pending>, block_base:usize}
 pub fn format_ids(rpc:&[u8])->Vec<u64>{
     let Ok(Some(clip))=bytes(rpc,9) else{return Vec::new();};
     let Ok(Some(list))=bytes(clip,1) else{return Vec::new();};
@@ -113,6 +113,11 @@ fn decode_windows(data:&[u8])->Result<String,&'static str>{
     if text.len()>MAX_TEXT{return Err("clipboard text exceeds limit");}Ok(text)
 }
 impl State{
+    /// Official Windows GameViewer 4.52.0.7792 initializes expected block_id=1
+    /// (render request 0x141143A3D, receiver compares at 0x1411416D2).
+    /// A zero-based transfer receives ClipboardError.CB_FAILED=2, observed
+    /// on TEXT 2026-12-25. Keep other dialects unchanged.
+    pub fn for_windows_peer()->Self{Self{block_base:1,..Self::default()}}
     pub fn offer(&mut self,id:u64,text:String)->Result<Vec<u8>,&'static str>{self.offer_formats(id,text,&[TextFormat::Windows])}
     /// Viewer offers: Windows hosts pick CF_UNICODETEXT, the official Mac host its UTF-8 type.
     pub fn offer_any_host(&mut self,id:u64,text:String)->Result<Vec<u8>,&'static str>{self.offer_formats(id,text,&[TextFormat::Windows,TextFormat::Mac])}
@@ -162,7 +167,7 @@ impl State{
             log::info!("Clipboard data request: format id={} blocks={}",number(ask,1).unwrap_or(0),data.as_ref().map_or(0,|d|d.chunks(BLOCK_BYTES).len()));
             if let Some(data)=data{
                 for (index,part) in data.chunks(BLOCK_BYTES).enumerate(){
-                    let mut block=Vec::new();string(1,key,&mut block);int(2,index as u64,&mut block);nested(3,part,&mut block);
+                    let mut block=Vec::new();string(1,key,&mut block);int(2,(index+self.block_base) as u64,&mut block);nested(3,part,&mut block);
                     out.messages.push((21,request(next(),3,&block)));
                 }
             }
@@ -188,6 +193,12 @@ impl State{
     }
     pub fn response(&mut self,rpc:&[u8])->Result<Option<String>,&'static str>{
         let Some(clip)=bytes(rpc,5)? else{return Ok(None);};
+        if let Some(confirm)=bytes(clip,3)? {
+            // Official ClipboardDataBlockConfirm {block_key=1, block_id=2, err=3}.
+            // Log only delivery status and index; never the key or clipboard text.
+            log::info!("Clipboard outgoing block acknowledged: index={} status={}",number(confirm,2)?,number(confirm,3)?);
+            return Ok(None);
+        }
         let Some(confirm)=bytes(clip,2)? else{return Ok(None);};
         let Some(pending)=self.pending.as_mut() else{return Ok(None);};
         if text_field(confirm,2)?!=pending.key{return Ok(None);}
@@ -239,6 +250,27 @@ mod tests{
             }
         }
     }
+    #[test]
+    fn official_win_452_expects_first_block_id_one() {
+        let mut provider=State::for_windows_peer();
+        let mut receiver=State::default();
+        let text="中文🙂\ntext";
+        let offer=provider.offer(1,text.into()).unwrap();
+        let asked=receiver.request(&offer,&mut||2).unwrap();
+        let sent=provider.request(&asked.messages[1].1,&mut||3).unwrap();
+        assert_eq!(sent.messages.len(),2);
+        let confirm=bytes(bytes(&sent.messages[0].1,5).unwrap().unwrap(),2).unwrap().unwrap();
+        assert_eq!(number(confirm,1),Ok(1));
+        assert_eq!(number(confirm,3),Ok(1));
+        receiver.response(&sent.messages[0].1).unwrap();
+        let block=bytes(bytes(&sent.messages[1].1,9).unwrap().unwrap(),3).unwrap().unwrap();
+        // Unlike our tolerant receiver, official GameViewer rejects id 0.
+        assert_eq!(number(block,2),Ok(1));
+        assert_eq!(receiver.request(&sent.messages[1].1,&mut||4).unwrap().text.as_deref(),Some(text));
+        let mut ack=Vec::new();string(1,text_field(block,1).unwrap(),&mut ack);int(2,1,&mut ack);int(3,1,&mut ack);
+        assert!(provider.response(&response(&[8,3],3,&ack)).unwrap().is_none());
+    }
+
     #[test]
     fn unnamed_windows_offer_still_serves_utf16le_with_crlf_and_nul(){
         let mut provider=State::default();

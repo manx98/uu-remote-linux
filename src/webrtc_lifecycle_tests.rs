@@ -789,3 +789,49 @@ async fn terminal_notifications_and_disconnect_preserve_control_channel() {
         viewer.router.lock().await.stop().await.unwrap();
     }).await.expect("terminal lifecycle regression exceeded deadline");
 }
+
+// The native Echo worker uses a real local SCTP CONTROL channel, but a fake
+// bridge readiness flag; no real desktop clipboard contents are accessed.
+#[tokio::test]
+async fn native_clipboard_echo_waits_for_text_bridge_and_reports_later_failure() {
+    let (host, channel, viewer, mut messages, _router) = local_control_pair().await;
+    let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ready, status) = tokio::sync::watch::channel(None);
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let task = tokio::spawn(reply_when_native_clipboard_ready(
+        channel,seq,rx,status,Duration::from_millis(500)));
+    requests.send(7).unwrap();
+    assert!(receive(&mut messages,3,Duration::from_millis(50)).await.is_none());
+    requests.send(8).unwrap();
+    ready.send_replace(Some(true));
+    let echo = receive(&mut messages,3,Duration::from_secs(2)).await.unwrap();
+    assert_eq!(echo_request_seq(&echo),Some(8));
+    assert!(echo_advertises_clipboard(&echo));
+    ready.send_replace(Some(false));
+    requests.send(9).unwrap();
+    let echo = receive(&mut messages,3,Duration::from_secs(2)).await.unwrap();
+    assert_eq!(echo_request_seq(&echo),Some(9));
+    assert!(!echo_advertises_clipboard(&echo));
+    drop(requests);
+    task.await.unwrap();
+    host.close().await.unwrap();
+    viewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_clipboard_echo_timeout_never_claims_unavailable_clipboard() {
+    let (host, channel, viewer, mut messages, _router) = local_control_pair().await;
+    let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_ready, status) = tokio::sync::watch::channel(None);
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let task = tokio::spawn(reply_when_native_clipboard_ready(
+        channel,seq,rx,status,Duration::from_millis(100)));
+    requests.send(11).unwrap();
+    let echo = receive(&mut messages,3,Duration::from_secs(2)).await.unwrap();
+    assert_eq!(echo_request_seq(&echo),Some(11));
+    assert!(!echo_advertises_clipboard(&echo));
+    drop(requests);
+    task.await.unwrap();
+    host.close().await.unwrap();
+    viewer.close().await.unwrap();
+}
